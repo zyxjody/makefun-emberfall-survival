@@ -1,0 +1,381 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Emberfall Survival — survive 3 days</title>
+<style>
+  html,body{margin:0;padding:0;background:#10160f;height:100%;font-family:Georgia,'Times New Roman',serif;color:#f3e9d2}
+  #wrap{max-width:1280px;margin:0 auto;padding:10px}
+  h1{font-size:22px;margin:4px 0 2px;letter-spacing:1px}
+  h1 span{color:#ffb347}
+  p.sub{margin:0 0 8px;color:#cbb98f;font-size:14px}
+  canvas{display:block;width:100%;height:auto;background:#1d2f1a;border:3px solid #5a4632;border-radius:10px;box-shadow:0 8px 30px rgba(0,0,0,.5)}
+  #bar{display:flex;gap:8px;flex-wrap:wrap;margin-top:8px}
+  #bar button{background:#3a2f1d;color:#ffe9b0;border:1px solid #8a6d3b;border-radius:8px;padding:9px 14px;font-size:15px;cursor:pointer;font-family:inherit}
+  #bar button:hover{background:#54401f}
+  #help{font-size:13px;color:#cbb98f;line-height:1.5;margin-top:8px}
+  #help b{color:#ffe9b0}
+</style>
+</head>
+<body>
+<div id="wrap">
+  <h1>🔥 Emberfall Survival <span>— survive 3 days in the valley</span></h1>
+  <p class="sub">Gather by day. Build before dark. Eat, or starve. Fight the wolves, or run. Survive all 3 nights to win.</p>
+  <canvas id="game" width="1280" height="720"></canvas>
+  <div id="bar">
+    <button id="btnStart">▶ Start / Restart (Enter)</button>
+    <button id="btnGather">🪓 Gather / Build (E)</button>
+    <button id="btnEat">🍎 Eat (F)</button>
+    <button id="btnAttack">⚔️ Attack (Space)</button>
+    <button id="btnShelter">⛺ Shelter — 8 wood (B)</button>
+    <button id="btnFire">🔥 Campfire — 4 wood + 2 stone (C)</button>
+  </div>
+  <div id="help"><b>Move</b> WASD / arrows &nbsp;·&nbsp; <b>E</b> gather wood, stone, berries &nbsp;·&nbsp; <b>F</b> eat (+30 hunger) &nbsp;·&nbsp; <b>Space</b> swing axe at wolves &nbsp;·&nbsp; <b>B</b> build shelter &nbsp;·&nbsp; <b>C</b> build campfire before nightfall &nbsp;·&nbsp; Night without fire drains health; hunger at 0 drains health. Wolves come at dusk — shelter makes your axe hit harder, fire keeps them at bay a little longer.</div>
+</div>
+<script>
+"use strict";
+// Emberfall Survival — playable browser game. No dependencies, no network.
+// Same rules as main.ts: day/night, hunger, gathering, building, night wolves.
+const cv = document.getElementById("game");
+const ctx = cv.getContext("2d");
+const W = 1280, H = 720;
+const params = new URLSearchParams(location.search);
+const scene = params.get("scene") || "";
+
+// Seeded RNG so the world layout is the same every load.
+function mulberry32(seed){let a=seed>>>0;return()=>{a|=0;a=(a+0x6d2b79f5)|0;let t=Math.imul(a^(a>>>15),1|a);t=(t+Math.imul(t^(t>>>7),61|t))^t;return((t^(t>>>14))>>>0)/4294967296;};}
+const rng = mulberry32(20261130);
+const rand = (a,b)=>a+rng()*(b-a);
+
+const state = {
+  mode: "title", // title | play | dead | win
+  day: 1, time: 0.08, // 0..1 through a day; <0.62 day, >=0.62 night
+  px: 640, py: 360, vx: 0, vy: 0,
+  hp: 100, hunger: 100, wood: 0, stone: 0, food: 2,
+  shelter: false, campfire: false, fireX: 0, fireY: 0,
+  kills: 0, gathered: 0, score: 0,
+  msg: "Dawn of day 1. Gather wood and food before dark.",
+  msgT: 0, swing: 0, hurt: 0, shake: 0,
+  nodes: [], wolves: [], parts: [], floats: [],
+};
+const NIGHT_START = 0.62;
+const DAY_LEN = 75; // seconds per full day/night cycle
+
+function makeWorld(){
+  state.nodes = [];
+  const kinds = [];
+  for(let i=0;i<14;i++) kinds.push("tree");
+  for(let i=0;i<8;i++) kinds.push("rock");
+  for(let i=0;i<10;i++) kinds.push("berry");
+  for(let i=0;i<6;i++) kinds.push("mushroom");
+  for(const kind of kinds){
+    state.nodes.push({kind, x: rand(70, W-70), y: rand(120, H-60), amt: kind==="tree"?3:2, sway: rand(0,6.28)});
+  }
+}
+function spawnWolves(n){
+  for(let i=0;i<n;i++){
+    const edge = Math.floor(Math.random()*4);
+    const x = edge===0?30:edge===1?W-30:rand(60,W-60);
+    const y = edge===2?110:edge===3?H-30:rand(120,H-60);
+    state.wolves.push({x, y, hp: 24+state.day*6, sp: 95+state.day*8, flash: 0});
+  }
+  say(`Night ${state.day}: ${n} wolves slip out of the dark!`);
+}
+function say(t){ state.msg = t; state.msgT = 5; }
+function floatText(x,y,text,color){ state.floats.push({x,y,text,color:color||"#ffe9b0",life:1.2}); }
+function reset(){
+  Object.assign(state, {day:1, time:0.08, px:640, py:360, hp:100, hunger:100, wood:0, stone:0, food:2,
+    shelter:false, campfire:false, kills:0, gathered:0, score:0, wolves:[], parts:[], floats:[], swing:0, hurt:0});
+  makeWorld();
+  state.mode = "play";
+  say("Dawn of day 1. Gather wood and food before dark.");
+}
+// Preset scenes for screenshots: same renderer, same game, fixed states.
+function applyScene(){
+  reset();
+  if(scene==="title"){ state.mode="title"; return; }
+  if(scene==="night"){
+    state.time=0.7; state.wood=9; state.stone=4; state.food=5; state.hunger=62; state.hp=74;
+    state.px=620; state.py=380; spawnWolves(3);
+    state.wolves[0].x=760; state.wolves[0].y=330; state.wolves[1].x=520; state.wolves[1].y=470; state.wolves[2].x=860; state.wolves[2].y=470;
+    say("Night 1: wolves! Fight with Space, or run to the fire.");
+  } else if(scene==="build"){
+    state.time=0.5; state.wood=6; state.stone=5; state.food=6; state.shelter=true; state.campfire=true;
+    state.fireX=700; state.fireY=420; state.px=640; state.py=380; state.day=2;
+    say("Day 2: shelter raised, campfire lit. The valley is yours — for now.");
+  } else if(scene==="dead"){
+    state.mode="dead"; state.hp=0; state.hunger=4; state.time=0.8; state.msg="The wolves bring you down. The ember goes out.";
+    state.campfire=false; spawnWolves(2);
+  } else if(scene==="win"){
+    state.mode="win"; state.day=3; state.time=0.98; state.hp=68; state.hunger=71; state.score=500;
+    state.msg="Three dawns, three nights — you lived.";
+    state.shelter=true; state.campfire=true; state.fireX=700; state.fireY=420; state.wood=11; state.food=8;
+  }
+}
+makeWorld();
+if(scene) applyScene();
+
+const keys = {};
+addEventListener("keydown", e=>{
+  keys[e.key.toLowerCase()] = true;
+  if(e.key===" "){ e.preventDefault(); attack(); }
+  if(e.key.toLowerCase()==="e") gather();
+  if(e.key.toLowerCase()==="f") eat();
+  if(e.key.toLowerCase()==="b") buildShelter();
+  if(e.key.toLowerCase()==="c") buildFire();
+  if(e.key==="Enter") startGame();
+});
+addEventListener("keyup", e=>{ keys[e.key.toLowerCase()] = false; });
+function startGame(){ if(state.mode!=="play") reset(); }
+document.getElementById("btnStart").onclick = startGame;
+document.getElementById("btnGather").onclick = ()=>{ if(state.mode==="play") gather(); };
+document.getElementById("btnEat").onclick = ()=>{ if(state.mode==="play") eat(); };
+document.getElementById("btnAttack").onclick = ()=>{ if(state.mode==="play") attack(); };
+document.getElementById("btnShelter").onclick = ()=>{ if(state.mode==="play") buildShelter(); };
+document.getElementById("btnFire").onclick = ()=>{ if(state.mode==="play") buildFire(); };
+
+function nearestNode(maxD){
+  let best=null, bd=maxD;
+  for(const n of state.nodes){ if(n.amt<=0) continue; const d=Math.hypot(n.x-state.px, n.y-state.py); if(d<bd){bd=d; best=n;} }
+  return best;
+}
+function gather(){
+  if(state.mode!=="play") return;
+  const n = nearestNode(74);
+  if(!n){ say("Nothing to gather here — walk up to a tree, rock or berry bush."); return; }
+  n.amt--; state.gathered++; state.score+=10;
+  if(n.kind==="tree"){ state.wood+=3; floatText(n.x,n.y-30,"+3 🪵 wood","#d9a066"); }
+  if(n.kind==="rock"){ state.stone+=2; floatText(n.x,n.y-30,"+2 🪨 stone","#cfcfcf"); }
+  if(n.kind==="berry"){ state.food+=3; floatText(n.x,n.y-30,"+3 🫐 food","#ff8fa3"); }
+  if(n.kind==="mushroom"){ state.food+=2; floatText(n.x,n.y-30,"+2 🍄 food","#e8c97a"); }
+  burst(n.x, n.y, n.kind==="tree"?"#8a5a2b":n.kind==="rock"?"#9aa0a6":"#e0526e");
+}
+function eat(){
+  if(state.mode!=="play") return;
+  if(state.food<=0){ say("No food left — gather berries (red bushes) or mushrooms."); return; }
+  if(state.hunger>=100){ say("Already full."); return; }
+  state.food--; state.hunger=Math.min(100, state.hunger+30); state.score+=5;
+  floatText(state.px, state.py-44, "+30 hunger", "#ffb347"); say("You eat. Hunger restored.");
+}
+function buildShelter(){
+  if(state.mode!=="play") return;
+  if(state.shelter){ say("Shelter already stands."); return; }
+  if(state.wood<8){ say(`Shelter needs 8 wood — you have ${state.wood}.`); return; }
+  state.wood-=8; state.shelter=true; state.score+=40;
+  say("⛺ Shelter raised! Your axe hits wolves harder now.");
+}
+function buildFire(){
+  if(state.mode!=="play") return;
+  if(state.campfire){ say("Campfire already burning."); return; }
+  if(state.wood<4 || state.stone<2){ say(`Campfire needs 4 wood + 2 stone — you have ${state.wood} wood, ${state.stone} stone.`); return; }
+  state.wood-=4; state.stone-=2; state.campfire=true; state.fireX=state.px+56; state.fireY=state.py+30; state.score+=40;
+  say("🔥 Campfire lit! Nights without fire drain your health.");
+}
+function attack(){
+  if(state.mode!=="play") return;
+  state.swing=0.22;
+  let hit=false;
+  for(const w of state.wolves){
+    if(Math.hypot(w.x-state.px, w.y-state.py)<86){
+      w.hp -= state.shelter?16:10; w.flash=0.2; hit=true;
+      floatText(w.x, w.y-24, state.shelter?"-16":"-10", "#ffd23f");
+      if(w.hp<=0){ state.kills++; state.score+=50; say(`Wolf driven off! (${state.kills} so far)`); burst(w.x,w.y,"#8a8f98"); }
+    }
+  }
+  if(!hit) say("You swing at the air. Wolves must be close to hit.");
+  state.wolves = state.wolves.filter(w=>w.hp>0);
+}
+function burst(x,y,color){ for(let i=0;i<10;i++) state.parts.push({x,y,vx:rand(-70,70),vy:rand(-90,20),life:rand(.3,.7),color}); }
+
+let last = performance.now();
+function loop(now){
+  const dt = Math.min(0.05, (now-last)/1000); last = now;
+  if(state.mode==="play") update(dt, now/1000);
+  draw(now/1000);
+  requestAnimationFrame(loop);
+}
+function isNight(){ return state.time>=NIGHT_START; }
+function update(dt, t){
+  // Movement
+  let mx=0, my=0;
+  if(keys["w"]||keys["arrowup"]) my-=1;
+  if(keys["s"]||keys["arrowdown"]) my+=1;
+  if(keys["a"]||keys["arrowleft"]) mx-=1;
+  if(keys["d"]||keys["arrowright"]) mx+=1;
+  if(mx||my){ const l=Math.hypot(mx,my); state.px=Math.max(36,Math.min(W-36,state.px+mx/l*210*dt)); state.py=Math.max(110,Math.min(H-36,state.py+my/l*210*dt)); }
+  // Clock
+  const wasNight = isNight();
+  state.time += dt/DAY_LEN;
+  if(state.time>=1){
+    state.time=0; state.day++;
+    if(state.day>3){ state.mode="win"; state.score+=500; return; }
+    for(const n of state.nodes) n.amt = n.kind==="tree"?3:2;
+    say(`Dawn of day ${state.day}. The forest has regrown.`);
+  }
+  if(!wasNight && isNight()){
+    spawnWolves(Math.min(3, state.day+1));
+    state.score+=0;
+  }
+  // Hunger / cold
+  state.hunger = Math.max(0, state.hunger - dt*(isNight()?1.1:0.7));
+  if(state.hunger<=0){ state.hp -= dt*4; if(state.msgT<=0) say("You are starving! Eat (F) — now."); }
+  if(isNight() && !state.campfire){ state.hp -= dt*1.6; }
+  // Wolves chase and bite
+  for(const w of state.wolves){
+    const d = Math.hypot(state.px-w.x, state.py-w.y);
+    if(d>34){ w.x += (state.px-w.x)/d*w.sp*dt; w.y += (state.py-w.y)/d*w.sp*dt; }
+    else if(Math.random()<dt*1.2){
+      state.hp -= state.campfire?4:6; state.hurt=0.3; state.shake=0.25;
+      floatText(state.px, state.py-44, state.campfire?"-4":"-6", "#ff5a5a");
+      if(state.hp<=0){ state.hp=0; state.mode="dead"; return; }
+    }
+    w.flash=Math.max(0,w.flash-dt);
+  }
+  if(state.hp<=0){ state.hp=0; state.mode="dead"; return; }
+  state.msgT=Math.max(0,state.msgT-dt);
+  state.swing=Math.max(0,state.swing-dt);
+  state.hurt=Math.max(0,state.hurt-dt);
+  state.shake=Math.max(0,state.shake-dt);
+  for(const p of state.parts){ p.x+=p.vx*dt; p.y+=p.vy*dt; p.vy+=160*dt; p.life-=dt; }
+  state.parts=state.parts.filter(p=>p.life>0);
+  for(const f of state.floats){ f.y-=26*dt; f.life-=dt; }
+  state.floats=state.floats.filter(f=>f.life>0);
+  state.score += dt*1; // survival tick
+}
+
+// ---------- Drawing ----------
+function draw(t){
+  ctx.save();
+  if(state.shake>0) ctx.translate(rand(-4,4), rand(-4,4));
+  const night = isNight();
+  const dayFrac = night ? (state.time-NIGHT_START)/(1-NIGHT_START) : state.time/NIGHT_START;
+  // Sky
+  const sky = ctx.createLinearGradient(0,0,0,H);
+  if(!night){ sky.addColorStop(0,"#8ec9ee"); sky.addColorStop(0.55,"#cfe8b0"); sky.addColorStop(1,"#7fae5a"); }
+  else { sky.addColorStop(0,"#0b1026"); sky.addColorStop(0.6,"#1c2340"); sky.addColorStop(1,"#2c2118"); }
+  ctx.fillStyle = sky; ctx.fillRect(-10,-10,W+20,H+20);
+  // Sun / moon
+  if(!night){
+    const sx = 120 + state.time/NIGHT_START*1040, sy = 120 - Math.sin(state.time/NIGHT_START*Math.PI)*60;
+    ctx.fillStyle="#ffdf6b"; ctx.beginPath(); ctx.arc(sx,sy,34,0,7); ctx.fill();
+    ctx.fillStyle="rgba(255,223,107,.25)"; ctx.beginPath(); ctx.arc(sx,sy,52,0,7); ctx.fill();
+  } else {
+    ctx.fillStyle="#f4f1de"; ctx.beginPath(); ctx.arc(1080,110,28,0,7); ctx.fill();
+    ctx.fillStyle="#c9c4a8"; ctx.beginPath(); ctx.arc(1070,104,7,0,7); ctx.arc(1090,118,5,0,7); ctx.fill();
+    ctx.fillStyle="#fff"; for(let i=0;i<40;i++){ const sx=(i*173)%W, sy=20+(i*97)%160; ctx.globalAlpha=.5+((i*7)%5)/10; ctx.fillRect(sx,sy,2,2); } ctx.globalAlpha=1;
+  }
+  // Ground
+  ctx.fillStyle = night?"#16240f":"#4d7a35"; ctx.fillRect(-10,100,W+20,H-90);
+  ctx.fillStyle = night?"#1a2c12":"#5d8a42";
+  for(let i=0;i<90;i++){ const gx=(i*137)%W, gy=120+(i*89)%580; ctx.fillRect(gx,gy,26,5); }
+  // Distant pines
+  for(let i=0;i<9;i++){ const tx=60+i*140, th=night?70:80; ctx.fillStyle=night?"#0e1a0c":"#2c5a24"; ctx.beginPath(); ctx.moveTo(tx,116); ctx.lineTo(tx+34,116-th); ctx.lineTo(tx+68,116); ctx.fill(); }
+  // Campfire glow
+  if(state.campfire){
+    const g=ctx.createRadialGradient(state.fireX,state.fireY,10,state.fireX,state.fireY,150);
+    g.addColorStop(0,"rgba(255,170,60,.55)"); g.addColorStop(1,"rgba(255,170,60,0)");
+    ctx.fillStyle=g; ctx.beginPath(); ctx.arc(state.fireX,state.fireY,150,0,7); ctx.fill();
+  }
+  // Nodes
+  for(const n of state.nodes){
+    if(n.amt<=0) continue;
+    if(n.kind==="tree"){
+      ctx.fillStyle="#6b4423"; ctx.fillRect(n.x-6,n.y-6,12,26);
+      ctx.fillStyle=night?"#1e4d22":"#2f7a33";
+      ctx.beginPath(); ctx.moveTo(n.x,n.y-58); ctx.lineTo(n.x-26,n.y-8); ctx.lineTo(n.x+26,n.y-8); ctx.fill();
+      ctx.beginPath(); ctx.moveTo(n.x,n.y-74); ctx.lineTo(n.x-19,n.y-34); ctx.lineTo(n.x+19,n.y-34); ctx.fill();
+    } else if(n.kind==="rock"){
+      ctx.fillStyle=night?"#5c6066":"#8d9399";
+      ctx.beginPath(); ctx.moveTo(n.x-22,n.y+8); ctx.lineTo(n.x-12,n.y-16); ctx.lineTo(n.x+12,n.y-18); ctx.lineTo(n.x+22,n.y+8); ctx.fill();
+    } else if(n.kind==="berry"){
+      ctx.fillStyle=night?"#3d2b1e":"#5a3a22"; ctx.beginPath(); ctx.arc(n.x,n.y,20,0,7); ctx.fill();
+      ctx.fillStyle="#e0526e"; for(let k=0;k<5;k++){ ctx.beginPath(); ctx.arc(n.x-12+k*6, n.y-6+((k*7)%11), 4, 0, 7); ctx.fill(); }
+    } else {
+      ctx.fillStyle="#e8c97a"; ctx.beginPath(); ctx.arc(n.x,n.y-4,11,0,7); ctx.fill(); ctx.fillStyle="#f5ecd0"; ctx.fillRect(n.x-3,n.y-4,6,12);
+    }
+  }
+  // Shelter
+  if(state.shelter){
+    const sx=state.px-120, sy=state.py+10;
+    ctx.fillStyle="#7a5a33"; ctx.beginPath(); ctx.moveTo(sx,sy+52); ctx.lineTo(sx+46,sy); ctx.lineTo(sx+92,sy+52); ctx.fill();
+    ctx.fillStyle="#4a3220"; ctx.beginPath(); ctx.moveTo(sx+34,sy+52); ctx.lineTo(sx+46,sy+28); ctx.lineTo(sx+58,sy+52); ctx.fill();
+    ctx.fillStyle="#ffe9b0"; ctx.font="13px Georgia"; ctx.fillText("⛺ shelter", sx+8, sy+68);
+  }
+  // Campfire
+  if(state.campfire){
+    ctx.fillStyle="#6b4423"; ctx.fillRect(state.fireX-20,state.fireY,40,7);
+    const fl=10+Math.sin(t*9)*4;
+    ctx.fillStyle="#ff9a2a"; ctx.beginPath(); ctx.moveTo(state.fireX,state.fireY-26-fl); ctx.quadraticCurveTo(state.fireX+13,state.fireY-6,state.fireX,state.fireY); ctx.quadraticCurveTo(state.fireX-13,state.fireY-6,state.fireX,state.fireY-26-fl); ctx.fill();
+    ctx.fillStyle="#ffd23f"; ctx.beginPath(); ctx.moveTo(state.fireX,state.fireY-16-fl*0.6); ctx.quadraticCurveTo(state.fireX+7,state.fireY-2,state.fireX,state.fireY); ctx.quadraticCurveTo(state.fireX-7,state.fireY-2,state.fireX,state.fireY-16-fl*0.6); ctx.fill();
+  }
+  // Wolves
+  for(const w of state.wolves){
+    ctx.fillStyle = w.flash>0?"#e8e8e8":"#6f757d";
+    ctx.beginPath(); ctx.ellipse(w.x,w.y,30,17,0,0,7); ctx.fill();
+    ctx.beginPath(); ctx.moveTo(w.x+20,w.y-12); ctx.lineTo(w.x+28,w.y-26); ctx.lineTo(w.x+32,w.y-8); ctx.fill();
+    ctx.beginPath(); ctx.moveTo(w.x+6,w.y-14); ctx.lineTo(w.x+12,w.y-28); ctx.lineTo(w.x+18,w.y-12); ctx.fill();
+    ctx.fillStyle="#ff3b30"; ctx.beginPath(); ctx.arc(w.x+24,w.y-6,3,0,7); ctx.fill();
+    ctx.fillStyle="#222"; ctx.fillRect(w.x-26,w.y+8,52,5);
+    ctx.fillStyle="#ff5a5a"; ctx.fillRect(w.x-26,w.y+8,52*Math.max(0,w.hp)/(24+state.day*6),5);
+  }
+  // Player
+  const bob = (keys["w"]||keys["a"]||keys["s"]||keys["d"]) ? Math.sin(t*10)*3 : 0;
+  ctx.fillStyle="rgba(0,0,0,.25)"; ctx.beginPath(); ctx.ellipse(state.px,state.py+26,22,7,0,0,7); ctx.fill();
+  ctx.fillStyle="#7a4a21"; ctx.beginPath(); ctx.arc(state.px,state.py+2+bob,20,0,7); ctx.fill(); // cloak
+  ctx.fillStyle="#f2c89b"; ctx.beginPath(); ctx.arc(state.px,state.py-16+bob,12,0,7); ctx.fill(); // face
+  ctx.fillStyle="#5a3a22"; ctx.beginPath(); ctx.arc(state.px,state.py-20+bob,12,Math.PI,0); ctx.fill(); // hood
+  ctx.fillStyle="#222"; ctx.beginPath(); ctx.arc(state.px-4,state.py-16+bob,2,0,7); ctx.arc(state.px+4,state.py-16+bob,2,0,7); ctx.fill();
+  if(state.swing>0){
+    ctx.strokeStyle="#d9d9d9"; ctx.lineWidth=4; ctx.beginPath();
+    ctx.moveTo(state.px+16,state.py); ctx.lineTo(state.px+52,state.py-26-state.swing*80); ctx.stroke();
+  }
+  // Particles / floats
+  for(const p of state.parts){ ctx.globalAlpha=Math.max(0,p.life*1.6); ctx.fillStyle=p.color; ctx.fillRect(p.x,p.y,5,5); }
+  ctx.globalAlpha=1;
+  ctx.font="bold 16px Georgia";
+  for(const f of state.floats){ ctx.globalAlpha=Math.max(0,Math.min(1,f.life)); ctx.fillStyle=f.color; ctx.fillText(f.text,f.x-20,f.y); }
+  ctx.globalAlpha=1;
+  // Night darkness overlay
+  if(night){ ctx.fillStyle=`rgba(6,10,30,${0.25+dayFrac*0.2})`; ctx.fillRect(-10,-10,W+20,H+20); }
+  // HUD
+  ctx.fillStyle="rgba(10,14,8,.72)"; ctx.fillRect(0,0,W,64);
+  ctx.fillStyle="#ffe9b0"; ctx.font="bold 19px Georgia";
+  ctx.fillText(`☀ Day ${state.day} / 3  ${night?"🌙 Night — wolves are out":"☀️ Day — gather now"}`, 18, 27);
+  ctx.font="15px Georgia"; ctx.fillStyle="#cbb98f";
+  ctx.fillText(state.msg, 18, 50);
+  drawBar(560, 14, 150, "HP", state.hp, "#e05252");
+  drawBar(730, 14, 150, "Hunger", state.hunger, "#ffb347");
+  ctx.fillStyle="#ffe9b0"; ctx.font="bold 16px Georgia";
+  ctx.fillText(`🪵 ${state.wood}   🪨 ${state.stone}   🍎 ${state.food}   🐺 ${state.kills} driven off   ★ ${Math.floor(state.score)}`, 900, 27);
+  ctx.font="14px Georgia"; ctx.fillStyle="#cbb98f";
+  ctx.fillText(state.shelter?"⛺ Shelter ✓":"⛺ Shelter: 8 wood (B)", 900, 50);
+  ctx.fillText(state.campfire?"🔥 Campfire ✓":"🔥 Fire: 4 wood + 2 stone (C)", 1065, 50);
+  // Time dial
+  ctx.fillStyle="#222"; ctx.fillRect(430,16,110,10);
+  ctx.fillStyle=night?"#5a6fd6":"#ffdf6b"; ctx.fillRect(430,16,110*state.time,10);
+  ctx.fillStyle="#cbb98f"; ctx.font="12px Georgia"; ctx.fillText("day → night", 430, 44);
+  if(state.hurt>0){ ctx.fillStyle=`rgba(255,0,0,${state.hurt*0.5})`; ctx.fillRect(0,0,W,H); }
+  // Screens
+  if(state.mode==="title") overlay("EMBERFALL SURVIVAL", "Gather by day. Build before dark. Survive 3 nights.", "Press Enter or ▶ Start — WASD to move, E to gather, F to eat, Space to fight");
+  if(state.mode==="dead") overlay("💀 YOU DID NOT SURVIVE", `You fell on day ${state.day}. Wolves driven off: ${state.kills} · gathered: ${state.gathered} · score ${Math.floor(state.score)}`, "Press Enter to try again — build a campfire before nightfall, and eat before hunger hits zero.");
+  if(state.mode==="win") overlay("🌅 YOU SURVIVED!", `Three dawns, three nights — the valley is yours. Wolves driven off: ${state.kills} · score ${Math.floor(state.score)}`, "Press Enter to play again.");
+  ctx.restore();
+}
+function drawBar(x,y,w,label,v,color){
+  ctx.fillStyle="#222"; ctx.fillRect(x,y,w,16);
+  ctx.fillStyle=color; ctx.fillRect(x,y,w*Math.max(0,v)/100,16);
+  ctx.fillStyle="#fff"; ctx.font="12px Georgia"; ctx.fillText(`${label} ${Math.ceil(v)}`, x+6, y+12);
+}
+function overlay(title, sub, hint){
+  ctx.fillStyle="rgba(8,10,6,.66)"; ctx.fillRect(0,0,W,H);
+  ctx.fillStyle="#ffe9b0"; ctx.font="bold 52px Georgia"; ctx.textAlign="center";
+  ctx.fillText(title, W/2, 300);
+  ctx.font="22px Georgia"; ctx.fillStyle="#f3e9d2"; ctx.fillText(sub, W/2, 350);
+  ctx.font="17px Georgia"; ctx.fillStyle="#ffb347"; ctx.fillText(hint, W/2, 400);
+  ctx.textAlign="left";
+}
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
